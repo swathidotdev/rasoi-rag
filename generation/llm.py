@@ -52,7 +52,10 @@ def build_prompt(query: str, recipes: list[dict], constraints: dict | None = Non
     if constraints.get("appliance"):
         lines.append(f"- Appliance: {constraints['appliance']}. Use only methods it allows.")
     if constraints.get("time"):
-        lines.append(f"- Time limit: {constraints['time']}, including preparation.")
+        lines.append(f"- Time limit: {constraints['time']}, including preparation "
+                     "and any soaking, marinating, fermenting or resting. Never shorten those "
+                     "steps below what the dish needs. If they do not fit, make a quick "
+                     "version that does without them.")
     if constraints.get("budget"):
         lines.append(f"- Budget: {constraints['budget']}.")
     rules = "\n".join(lines) or "- None."
@@ -81,7 +84,7 @@ Ingredients:
 Instructions:
 1. <step>
 
-Estimated Time: <total minutes> minutes
+Estimated Time: <total minutes, including any soaking, marinating, fermenting or resting> minutes
 Serves: <number>"""
 
 

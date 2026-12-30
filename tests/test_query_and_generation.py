@@ -6,7 +6,9 @@ import requests
 from generation import groq_client
 from generation.groq_client import LLMError, call_groq
 from generation.llm import build_prompt, generate_recipe
-from generation.recipe_parser import parse_minutes, parse_recipe
+from generation.recipe_parser import (
+    parse_minutes, parse_recipe, total_minutes, waiting_times,
+)
 from retrieval import query_expander
 from retrieval.query_expander import optimize_query
 from tests.conftest import GOOD_RECIPE
@@ -82,6 +84,38 @@ def test_parse_markdown_recipe():
 ])
 def test_parse_minutes(text, minutes):
     assert parse_minutes(text) == minutes
+
+
+@pytest.mark.parametrize("step, expected", [
+    ("Let the batter ferment at room temperature for 12 hours", {"fermenting": 720}),
+    ("Marinate the chicken with curd, salt and spices for 30 minutes", {"marinating": 30}),
+    ("Soak the rice for 4-6 hours, then cook for 20 minutes", {"soaking": 360}),
+    ("Refrigerate overnight", {"chilling": 480}),
+    ("Rest the dough for half an hour", {"resting": 30}),
+    ("Leave for 2 hours to rise", {"rising": 120}),
+    ("Soak for 1 hour 30 minutes", {"soaking": 90}),
+    ("Add the rest of the spices and cook for 10 minutes", {}),
+    ("Add the chilli and fry for 2 minutes", {}),
+    ("Drain the soaked dal", {}),
+    ("Pressure cook the soaked chana for 25 minutes", {}),
+    ("Set aside covered to ferment for 20 minutes", {"fermenting": 20}),
+    ("Marinate the mutton with curd and leave it aside for 1 hour", {"resting": 60}),
+    ("Soak for 2 hours, grind, and ferment for 8 hours", {"soaking": 120, "fermenting": 480}),
+])
+def test_waiting_times(step, expected):
+    assert waiting_times([step]) == expected
+
+
+def test_waiting_in_ingredients_counts_once():
+    assert waiting_times(["Soak the dal for 4 hours"], ["1 cup rice (soaked overnight)"]) == {"soaking": 480}
+
+
+def test_total_minutes():
+    assert total_minutes(60, {"soaking": 480, "fermenting": 720}) == 1260
+    assert total_minutes(60, {"marinating": 30}) == 60  # may already be included
+    assert total_minutes(45, {}) == 45
+    assert total_minutes(None, {"soaking": 60}) == 60
+    assert total_minutes(None, {}) is None
 
 
 # ── Generation ────────────────────────────────────────────────

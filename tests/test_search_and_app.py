@@ -81,6 +81,14 @@ def test_generate(index, groq):
     assert session["query"] == "simple dal" and session["references"]
 
 
+def test_hidden_waiting_time_is_shown(index, groq):
+    groq.replies = [ui_recipe_with("coconut oil").replace("soak the dal", "soak the dal overnight")]
+    score = generate(index, time="1 hour")[3]
+    assert "Plan for about 8 h 40 min" in score and "8 h soaking" in score and "time 0.00" in score
+    groq.replies = [ui_recipe_with("coconut oil")]
+    assert "Plan for" not in generate(index, time="1 hour")[3]
+
+
 def test_diet_from_the_text_is_enforced_and_scored(index, groq):
     groq.replies = [ui_recipe_with("ghee")]
     summary, _, _, score, _ = generate(index, "vegan dal")

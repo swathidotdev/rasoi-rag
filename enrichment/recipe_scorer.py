@@ -11,6 +11,7 @@ import numpy as np
 from enrichment.diet_rules import DIET_RULES, find_violations, normalize_diets
 from enrichment.ingredient_parser import canonical_name, names_match, parse_ingredient
 from enrichment.substitution_model import get_substitutes
+from generation.recipe_parser import total_minutes, waiting_times
 from retrieval.embedder import load_embedder
 
 WEIGHTS = {"coherence": 0.3, "constraint": 0.4, "feasibility": 0.3}
@@ -165,9 +166,11 @@ def score_recipe(
     if not recipe_steps or not recipe_ingredients:
         raise ValueError("a recipe needs at least one ingredient and one step")
 
+    waiting = waiting_times(recipe_steps, recipe_ingredients)
+    total_time = total_minutes(estimated_time_minutes, waiting)
     checks = constraint_checks(
         " ".join(recipe_steps), recipe_ingredients, dietary_restrictions, available_appliances,
-        max_time_minutes, estimated_time_minutes, max_budget, estimated_cost,
+        max_time_minutes, total_time, max_budget, estimated_cost,
     )
     parts = {
         "coherence": coherence_score(recipe_steps),
@@ -182,6 +185,8 @@ def score_recipe(
         "constraint_score": parts["constraint"],
         "feasibility_score": parts["feasibility"],
         "constraint_checks": checks,
+        "total_time_minutes": total_time,
+        "waiting_minutes": waiting,
         "overall_score": round(overall, 4),
         "weights_used": {name: round(weight / total, 4) for name, weight in used.items()},
     }

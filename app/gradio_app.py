@@ -89,7 +89,13 @@ def format_cost(cost: dict, budget: float | None = None) -> str:
     return "\n\n".join(lines)
 
 
-def format_score(score: dict) -> str:
+def _duration(minutes: float) -> str:
+    hours, rest = divmod(round(minutes), 60)
+    parts = [f"{hours} h"] * bool(hours) + [f"{rest} min"] * bool(rest)
+    return " ".join(parts)
+
+
+def format_score(score: dict, stated_minutes: float | None = None) -> str:
     rows = [
         f"### {verdict(score['overall_score'])}: {score['overall_score']:.2f} out of 1",
         "| Part | Score |\n|---|---|\n"
@@ -101,6 +107,10 @@ def format_score(score: dict) -> str:
         checks = ", ".join(f"{name.replace('_', '-')} {value:.2f}"
                            for name, value in score["constraint_checks"].items())
         rows.append(f"Constraints checked: {checks}")
+    total = score["total_time_minutes"]
+    if total and total != stated_minutes:
+        waits = ", ".join(f"{_duration(m)} {kind}" for kind, m in score["waiting_minutes"].items())
+        rows.append(f"⏳ **Plan for about {_duration(total)}**, including {waits}.")
     return "\n\n".join(rows)
 
 
@@ -171,7 +181,7 @@ def generate(index: SearchIndex, text, image, pantry_text, diet, appliance, time
         parse_minutes(time_limit), parsed.minutes, budget, cost["total_cost_value"],
     )
     session = {"query": request, "references": references}
-    return summary, recipe.text, format_cost(cost, budget), format_score(score), session
+    return summary, recipe.text, format_cost(cost, budget), format_score(score, parsed.minutes), session
 
 
 _SUBSTITUTE_PATTERNS = [

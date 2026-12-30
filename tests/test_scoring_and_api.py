@@ -55,6 +55,12 @@ def test_time_and_budget_change_the_score():
     assert checks(max_budget=100, estimated_cost=150) == {"budget": 0.5}
 
 
+def test_hidden_waiting_time_breaks_the_time_limit():
+    steps = ["Grind the rice and dal", "Ferment the batter for 12 hours", "Cook the dosas"]
+    score = score_recipe(steps, ITEMS, max_time_minutes=60, estimated_time_minutes=60)
+    assert score["constraint_checks"] == {"time": 0} and score["total_time_minutes"] == 780
+
+
 def test_nothing_to_check_is_not_a_perfect_score():
     score = score_recipe(STEPS, ITEMS)
     assert score["constraint_score"] is None and score["feasibility_score"] is None

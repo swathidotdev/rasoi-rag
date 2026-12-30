@@ -53,6 +53,62 @@ def parse_minutes(text: str) -> int | None:
     return int(number.group()) or None if number else None
 
 
+# Steps where you wait instead of cook. Recipes often leave these out of their time.
+_WAITING = {
+    "soaking": r"soak(?:ed|ing)?",
+    "fermenting": r"ferment(?:ed|ing|ation)?",
+    "marinating": r"marinat(?:e|ed|ing)",
+    "rising": r"(?:rise|proof|prove)",
+    "chilling": r"(?:chill(?:ed|ing)?|refrigerat(?:e|ed|ing)|freez(?:e|ing)|frozen)",
+    "resting": r"(?:rest(?:ed|ing)?(?! of\b)|(?:set|keep|leave) (?:it |them )?aside|stand|sit)",
+}
+_DURATION = (
+    r"(?:overnight|(?:\d[\d\s./½]*(?:\s*(?:-|–|to)\s*\d[\d./]*)?|an?|half an)\s*"
+    r"(?:hours?|hrs?|minutes?|mins?)\b(?:\s*(?:and\s*)?\d+\s*(?:minutes?|mins?)\b)?)"
+)
+OVERNIGHT_MINUTES = 8 * 60
+# "the soaked dal" and "the rest" are things, not waiting steps
+_WAITING_RE = re.compile(
+    r"(?<!\bthe )\b(?:" + "|".join(f"(?P<{kind}>{verb})" for kind, verb in _WAITING.items()) + r")\b"
+)
+
+
+def waiting_times(steps: list[str], ingredients: list[str] = ()) -> dict[str, int]:
+    """Minutes of soaking, fermenting and so on, read from the recipe text.
+
+    Things soaked separately soak at the same time, so each kind counts once,
+    using its longest time.
+    """
+    found: dict[str, int] = {}
+    for text in [*steps, *ingredients]:
+        for sentence in re.split(r"[.;]\s|\bthen\b", text.lower()):
+            start = 0
+            for duration in re.finditer(rf"\b{_DURATION}", sentence):
+                # Each duration belongs to one step: "2 hours to rise", or else the
+                # closest waiting word before it ("set aside to ferment for 2 hours").
+                after = re.match(r"\s+(?:to|of|for)\s+", sentence[duration.end():])
+                step = after and _WAITING_RE.match(sentence, duration.end() + after.end())
+                if not step:
+                    before = list(_WAITING_RE.finditer(sentence, start, duration.start()))
+                    step = before[-1] if before else None
+                start = duration.end()
+                if not step:
+                    continue
+                overnight = "overnight" in duration.group()
+                minutes = OVERNIGHT_MINUTES if overnight else parse_minutes(duration.group())
+                if minutes:
+                    found[step.lastgroup] = max(found.get(step.lastgroup, 0), minutes)
+    return found
+
+
+def total_minutes(stated: float | None, waiting: dict[str, int]) -> float | None:
+    """Real time needed. Waiting is added only when the stated time cannot include it."""
+    wait = sum(waiting.values())
+    if not stated:
+        return wait or None
+    return stated if stated >= wait else stated + wait
+
+
 def parse_recipe(text: str) -> ParsedRecipe:
     recipe = ParsedRecipe()
     section = None
