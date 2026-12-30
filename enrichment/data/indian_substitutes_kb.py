@@ -103,6 +103,14 @@ INDIAN_SUBSTITUTES_KB = {
     "lime": ["lemon", "tamarind", "dry mango powder", "vinegar"],
     "vinegar": ["lemon juice", "lime juice", "tamarind", "dry mango powder"],
 
+    # Protein
+    "chicken": ["paneer", "tofu", "soya chunks", "mushroom"],
+    "mutton": ["chicken", "soya chunks", "raw jackfruit", "mushroom"],
+    "fish": ["prawn", "tofu", "paneer", "raw banana"],
+    "egg": ["curd", "mashed banana", "flaxseed meal", "silken tofu"],
+    "tofu": ["paneer", "soya chunks", "mushroom"],
+    "cheese": ["paneer", "tofu", "nutritional yeast"],
+
     # Others
     "tapioca": ["sabudana", "rice", "sooji"],
     "corn flour": ["maida", "besan", "arrowroot", "potato starch"],

@@ -1,69 +1,80 @@
-# Usage: python test_eval.py
+"""Generate recipes for sample requests and score them.
+
+Usage: python -m scripts.evaluate [--limit 3]
+
+Needs GROQ_API_KEY, because it scores real generated recipes.
+"""
+import argparse
+import logging
+import sys
+import time
+
+import config  # noqa: F401  (must come before torch)
 
 import pandas as pd
-from config import DATAFRAME_PATH, METRIC_WEIGHTS, OVERLAP_THRESHOLD
 
-from retrieval.embedder import load_embedder
-from retrieval.bm25_retriever import load_bm25_index
-from retrieval.vector_store import load_vector_store
-from retrieval.hybrid_retriever import hybrid_retrieve
-from evaluation.query_expander import optimize_query
-from evaluation.ragas_eval import run_evaluation, save_results
+from evaluation.metrics import evaluate_recipe, save_result
+from generation.groq_client import LLMError, has_api_key
+from generation.llm import generate_recipe
+from retrieval.hybrid_retriever import IndexNotReadyError, hybrid_retrieve, load_search_index
+from retrieval.query_expander import optimize_query
 
-RAW_QUERIES = [
-    "i have leftover boiled potatoes and some onions, what do I make?",
-    "i want a cake but without chocolate",
-    "i have eggs, bread, and butter, quick breakfast",
-    "i want spicy chicken curry under 30 minutes",
-    "gluten free cookies with oats",
-    "pasta with no cream, healthy",
-    "i have bananas going bad, easy dessert",
-    "something with rice and vegetables, no meat",
+# (request, ingredients at home)
+SAMPLES = [
+    ("quick curry with leftover boiled potatoes", ["potato", "onion", "tomato"]),
+    ("eggless cake without chocolate", ["maida", "sugar", "milk"]),
+    ("spicy chicken curry under 45 minutes", ["chicken", "onion", "yogurt"]),
+    ("gluten free breakfast", ["rice", "coconut"]),
+    ("pasta with no cream", ["pasta", "tomato", "garlic"]),
+    ("dessert with ripe bananas", ["banana", "milk"]),
+    ("vegetable rice, no meat", ["rice", "carrot", "peas"]),
+    ("vegan spinach curry", ["spinach", "chickpea", "tomato"]),
 ]
 
-print("=" * 55)
-print("Loading from disk...")
-print("=" * 55)
-df         = pd.read_parquet(DATAFRAME_PATH)
-bm25       = load_bm25_index()
-embedder   = load_embedder()
-collection = load_vector_store()
-print(f"Loaded {len(df)} recipes.\n")
 
-print("=" * 55)
-print("Building eval rows...")
-print("=" * 55)
-eval_rows = []
-for raw_query in RAW_QUERIES:
-    opt = optimize_query(raw_query)
-    retrieved = hybrid_retrieve(
-        query=opt["optimized_query"],
-        exclusions=opt["exclusions"],
-        df=df, bm25=bm25,
-        collection=collection, embedder=embedder,
-    )
-    contexts         = [r["full_text"] for r in retrieved]
-    simulated_answer = retrieved[0]["full_text"] if retrieved else ""
-    ingredients      = [w for w in opt["optimized_query"].split() if len(w) > 3]
-    eval_rows.append({
-        "query":                 raw_query,
-        "answer":                simulated_answer,
-        "contexts":              contexts,
-        "available_ingredients": ingredients,
-    })
-    print(f"  {raw_query[:50]}...")
-    print(f"  → {retrieved[0]['title'] if retrieved else 'None'}\n")
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--limit", type=int, default=len(SAMPLES), help="number of requests to run")
+    limit = parser.parse_args().limit
+    logging.basicConfig(level=logging.WARNING, format="%(message)s")
 
-print("=" * 55)
-print("Running evaluation...")
-print("=" * 55)
-df_results = run_evaluation(eval_rows=eval_rows, embedder=embedder, model_name="hybrid_rag")
-save_results(df_results)
+    if not has_api_key():
+        sys.exit("GROQ_API_KEY is not set. Copy .env.example to .env and add your key.")
+    try:
+        index = load_search_index()
+    except IndexNotReadyError as error:
+        sys.exit(str(error))
 
-print("\n── Results ───────────────────────────────────")
-pd.set_option("display.width", 120)
-pd.set_option("display.float_format", "{:.3f}".format)
-print(df_results[[
-    "query", "faithfulness", "answer_relevance",
-    "contextual_precision", "contextual_recall", "overall_score"
-]].to_string(index=False))
+    rows = []
+    for request, pantry in SAMPLES[:limit]:
+        query = optimize_query(request)
+        references = hybrid_retrieve(
+            query["optimized_query"], index, query["exclusions"], query["diets"], request
+        )
+        if not references:
+            print(f"No matching recipes: {request}")
+            continue
+        try:
+            recipe = generate_recipe(request, references, {
+                "ingredients": pantry, "diets": query["diets"], "exclusions": query["exclusions"],
+            })
+        except LLMError as error:
+            print(f"Generation failed: {request} ({error})")
+            continue
+        scores = evaluate_recipe(
+            request, recipe.text, recipe.parsed.ingredients, references, pantry, index.embedder
+        )
+        save_result(request, recipe.text, scores)
+        rows.append({"request": request, **scores, "rule_problems": len(recipe.problems)})
+        print(f"Scored: {request}")
+        time.sleep(2)  # stay under the free tier's rate limit
+
+    if not rows:
+        sys.exit("No recipes were scored.")
+    table = pd.DataFrame(rows)
+    print("\n" + table.to_string(index=False, float_format="{:.2f}".format))
+    print("\nAverages\n" + table.drop(columns="request").mean().round(3).to_string())
+
+
+if __name__ == "__main__":
+    main()

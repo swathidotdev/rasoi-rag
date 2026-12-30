@@ -1,2 +1,1 @@
-
-from generation.llm import generate_recipe
+"""LLM recipe generation and parsing."""

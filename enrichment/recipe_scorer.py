@@ -1,393 +1,196 @@
-import os
-import sys
+"""Heuristic recipe score: a weighted average of coherence, constraints and pantry fit.
+
+This is a rule-based score, not a learned or search-based one. Parts that cannot
+be judged (for example pantry fit with no pantry given) are None and are left
+out of the average.
+"""
 import re
-import importlib.util
-from sentence_transformers import SentenceTransformer
-from sklearn.metrics.pairwise import cosine_similarity
+
 import numpy as np
 
-# ── Load substitution model ────────────────────────────────────
-base = os.path.dirname(os.path.abspath(__file__))
-sub_path = os.path.join(base, "..", "substitution", "substitution_model.py")
-spec = importlib.util.spec_from_file_location("substitution_model", sub_path)
-sub_mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(sub_mod)
-get_substitutes = sub_mod.get_substitutes
+from enrichment.diet_rules import DIET_RULES, find_violations, normalize_diets
+from enrichment.ingredient_parser import canonical_name, names_match, parse_ingredient
+from enrichment.substitution_model import get_substitutes
+from retrieval.embedder import load_embedder
 
-# ── Load embedder for coherence scoring ───────────────────────
-embedder = sub_mod.embedder  # reuse already loaded model
+WEIGHTS = {"coherence": 0.3, "constraint": 0.4, "feasibility": 0.3}
+ALWAYS_AVAILABLE = {"water", "ice"}
 
-# ──────────────────────────────────────────────────────────────
-# COMPONENT 1: COHERENCE SCORE
-# Checks if cooking steps follow a logical order
-# by measuring semantic flow between consecutive steps
-# ──────────────────────────────────────────────────────────────
-
-# Expected cooking action order in Indian recipes
-COOKING_STAGE_KEYWORDS = [
-    # Stage 1 - Prep
-    ["wash", "soak", "clean", "peel", "chop", "dice", "slice", "grate",
-     "grind", "mince", "marinate", "mix", "prepare", "cut"],
-    # Stage 2 - Heat/Base
+# Usual order of actions in a recipe.
+COOKING_STAGES = [
+    ["wash", "soak", "clean", "peel", "chop", "dice", "slice", "grate", "grind", "mince",
+     "marinate", "prepare", "cut"],
     ["heat", "warm", "boil", "preheat", "melt"],
-    # Stage 3 - Tempering/Frying
-    ["add", "saute", "fry", "temper", "splutter", "crackle", "roast",
-     "toast", "brown"],
-    # Stage 4 - Main cooking
-    ["cook", "simmer", "stir", "mix", "combine", "pour", "pressure cook",
-     "bake", "steam", "knead"],
-    # Stage 5 - Finishing
-    ["garnish", "serve", "season", "adjust", "rest", "cool", "plate"]
+    ["add", "saute", "sauté", "fry", "temper", "splutter", "crackle", "roast", "toast", "brown"],
+    ["cook", "simmer", "stir", "mix", "combine", "pour", "bake", "steam", "knead"],
+    ["garnish", "serve", "season", "adjust", "rest", "cool", "plate"],
 ]
 
+# Cooking methods and the appliances that can do them. Hand work such as mixing
+# is left out because it never rules out a recipe. Longer phrases come first so
+# "pressure cook" and "air fry" are not also counted as something else.
+METHOD_APPLIANCES = {
+    "pressure cook": {"pressure cooker"},
+    "air fry":       {"air fryer"},
+    "deep fry":      {"stovetop"},
+    "stir fry":      {"stovetop"},
+    "microwave":     {"microwave"},
+    "bake":          {"oven", "air fryer"},
+    "preheat oven":  {"oven"},
+    "grill":         {"oven", "air fryer", "stovetop"},
+    "roast":         {"oven", "air fryer", "stovetop"},
+    "toast":         {"oven", "air fryer", "stovetop"},
+    "steam":         {"stovetop", "pressure cooker", "microwave"},
+    "boil":          {"stovetop", "pressure cooker", "microwave"},
+    "saute":         {"stovetop"},
+    "simmer":        {"stovetop", "pressure cooker"},
+    "temper":        {"stovetop"},
+    "fry":           {"stovetop"},
+}
+
+# Labels used by the UI. Only the "only" options rule out the stovetop.
+APPLIANCE_LABELS = {
+    "stovetop only":   ["stovetop"],
+    "microwave only":  ["microwave"],
+    "oven":            ["oven", "stovetop"],
+    "air fryer":       ["air fryer", "stovetop"],
+    "pressure cooker": ["pressure cooker", "stovetop"],
+}
+
+
+def _mentions(text: str, word: str) -> bool:
+    """Match a verb in its common forms: fry, fries, fried, frying."""
+    stem = re.escape(word)
+    if word.endswith("y"):
+        stem = rf"{re.escape(word[:-1])}(?:y|ie)"
+    elif word.endswith("e"):
+        stem = rf"{re.escape(word[:-1])}e?"
+    last = re.escape(word[-1])
+    return re.search(rf"\b{stem}{last}?(?:s|es|d|ed|ing)?\b", text) is not None
+
+
 def coherence_score(steps: list[str]) -> float:
-    """
-    Scores how logically ordered the cooking steps are.
-    
-    Two components:
-    1. Sequential embedding similarity — consecutive steps should
-       be semantically related (not jump randomly)
-    2. Stage order bonus — steps that follow prep->cook->serve
-       order get a bonus
-    
-    Returns score between 0 and 1.
-    """
-    if not steps or len(steps) < 2:
-        return 0.5  # neutral score if too few steps
+    """How well steps relate to each other and follow the usual cooking order."""
+    if len(steps) < 2:
+        return 0.5  # too short to judge
 
-    # ── Component 1: Embedding flow ───────────────────────────
-    step_embeddings = embedder.encode(steps)
-    flow_scores = []
-    for i in range(len(step_embeddings) - 1):
-        sim = cosine_similarity(
-            [step_embeddings[i]],
-            [step_embeddings[i + 1]]
-        )[0][0]
-        flow_scores.append(float(sim))
+    vectors = load_embedder().encode(steps, normalize_embeddings=True, show_progress_bar=False)
+    flow = float(np.mean(np.clip(np.sum(vectors[:-1] * vectors[1:], axis=1), 0, 1)))
 
-    avg_flow = np.mean(flow_scores)
-
-    # ── Component 2: Stage order check ────────────────────────
-    def get_stage(step_text):
-        step_lower = step_text.lower()
-        for stage_idx, keywords in enumerate(COOKING_STAGE_KEYWORDS):
-            for kw in keywords:
-                if kw in step_lower:
-                    return stage_idx
-        return -1  # unknown stage
-
-    stages = [get_stage(s) for s in steps]
-    known_stages = [(i, s) for i, s in enumerate(stages) if s != -1]
-
-    stage_order_score = 0.5  # default neutral
-    if len(known_stages) >= 2:
-        in_order = sum(
-            1 for i in range(len(known_stages) - 1)
-            if known_stages[i][1] <= known_stages[i + 1][1]
-        )
-        stage_order_score = in_order / (len(known_stages) - 1)
-
-    # ── Combined coherence ─────────────────────────────────────
-    final = 0.6 * avg_flow + 0.4 * stage_order_score
-    return round(float(final), 4)
+    stages = []
+    for step in steps:
+        text = step.lower()
+        stage = next((i for i, words in enumerate(COOKING_STAGES)
+                      if any(_mentions(text, w) for w in words)), None)
+        if stage is not None:
+            stages.append(stage)
+    order = 0.5
+    if len(stages) >= 2:
+        order = sum(a <= b for a, b in zip(stages, stages[1:])) / (len(stages) - 1)
+    return round(0.6 * flow + 0.4 * order, 4)
 
 
-# ──────────────────────────────────────────────────────────────
-# COMPONENT 2: CONSTRAINT SATISFACTION SCORE
-# Checks if the recipe respects user constraints
-# ──────────────────────────────────────────────────────────────
+def appliance_score(recipe_text: str, appliances: list[str]) -> float | None:
+    """Share of the recipe's cooking methods the available appliances can do."""
+    text = re.sub(r"[-\s]+", " ", recipe_text.lower())
+    available = {a.lower().strip() for a in appliances}
+    results = []
+    for method, suitable in METHOD_APPLIANCES.items():
+        if _mentions(text, method):
+            results.append(bool(suitable & available))
+            stem = re.escape(method[:-1])
+            text = re.sub(rf"\b{stem}\w*", " ", text)
+    return sum(results) / len(results) if results else None
 
-# Dietary restriction rules
-DIETARY_RULES = {
-    "vegan": {
-        "banned": ["milk", "curd", "yogurt", "paneer", "ghee", "butter",
-                   "cream", "khoya", "honey", "egg", "meat", "chicken",
-                   "fish", "prawn", "mutton", "condensed milk", "buttermilk"]
-    },
-    "vegetarian": {
-        "banned": ["meat", "chicken", "fish", "prawn", "mutton", "beef",
-                   "pork", "egg", "seafood"]
-    },
-    "jain": {
-        "banned": ["onion", "garlic", "potato", "carrot", "radish",
-                   "beetroot", "meat", "chicken", "fish", "egg"]
-    },
-    "gluten_free": {
-        "banned": ["wheat", "atta", "maida", "sooji", "bread", "barley",
-                   "rye", "semolina"]
-    },
-    "diabetic": {
-        "banned": ["sugar", "jaggery", "honey", "white rice", "maida",
-                   "potato", "condensed milk"]
-    }
-}
 
-# Appliance keywords — what each appliance can do
-APPLIANCE_ACTIONS = {
-    "pressure cooker": ["pressure cook", "cook", "boil", "steam"],
-    "microwave": ["microwave", "heat", "warm", "melt"],
-    "oven": ["bake", "roast", "grill", "preheat"],
-    "air fryer": ["air fry", "fry", "roast", "crisp"],
-    "stovetop": ["fry", "saute", "boil", "simmer", "cook", "temper",
-                 "heat", "stir", "roast"],
-    "blender": ["blend", "grind", "puree", "mix"],
-    "mixer": ["mix", "knead", "blend", "whisk"]
-}
+def _limit_score(actual: float, limit: float) -> float:
+    """1.0 within the limit, falling to 0 at twice the limit."""
+    return 1.0 if actual <= limit else max(0.0, 1.0 - (actual - limit) / limit)
 
-def constraint_satisfaction_score(
-    recipe_text: str,
-    recipe_ingredients: list[str],
-    dietary_restrictions: list[str] = None,
-    available_appliances: list[str] = None,
-    max_time_minutes: int = None,
-    estimated_time_minutes: int = None
-) -> float:
-    """
-    Scores how well the recipe satisfies user constraints.
-    
-    Checks:
-    1. Dietary restrictions — no banned ingredients
-    2. Appliance compatibility — steps match available appliances
-    3. Time constraint — recipe fits within time budget
-    
-    Returns score between 0 and 1.
-    """
+
+def constraint_checks(
+    recipe_text, ingredients, diets=None, appliances=None,
+    max_time=None, estimated_time=None, max_budget=None, estimated_cost=None,
+) -> dict[str, float]:
+    """Score each constraint the user gave. Ones that cannot be checked are left out."""
+    checks = {}
+    for diet in normalize_diets(diets):
+        if diet in DIET_RULES:
+            violations = find_violations(ingredients, diet)
+            checks[diet] = max(0.0, 1.0 - 0.25 * len(violations))
+    if appliances:
+        score = appliance_score(recipe_text, appliances)
+        if score is not None:
+            checks["appliance"] = score
+    if max_time and estimated_time:
+        checks["time"] = _limit_score(estimated_time, max_time)
+    if max_budget and estimated_cost is not None:
+        checks["budget"] = _limit_score(estimated_cost, max_budget)
+    return {name: round(value, 4) for name, value in checks.items()}
+
+
+def feasibility_score(ingredients: list[str], pantry: list[str] | None) -> float | None:
+    """1.0 per ingredient at home, 0.6 if a substitute is, otherwise 0."""
+    pantry = [item for item in (pantry or []) if canonical_name(item)]
+    if not pantry:
+        return None
     scores = []
-
-    # ── Check 1: Dietary restrictions ─────────────────────────
-    if dietary_restrictions:
-        for restriction in dietary_restrictions:
-            restriction = restriction.lower().strip()
-            if restriction in DIETARY_RULES:
-                banned = DIETARY_RULES[restriction]["banned"]
-                violations = [
-                    ing for ing in recipe_ingredients
-                    if any(b in ing.lower() for b in banned)
-                ]
-                diet_score = 1.0 if not violations else max(
-                    0.0, 1.0 - (len(violations) * 0.25)
-                )
-                scores.append(diet_score)
-
-    # ── Check 2: Appliance compatibility ──────────────────────
-    if available_appliances:
-        recipe_lower = recipe_text.lower()
-        # Find all cooking actions mentioned in recipe
-        all_actions_in_recipe = []
-        for appliance, actions in APPLIANCE_ACTIONS.items():
-            for action in actions:
-                if action in recipe_lower:
-                    all_actions_in_recipe.append((action, appliance))
-
-        # Check if required actions can be done with available appliances
-        available_lower = [a.lower() for a in available_appliances]
-        compatible = []
-        for action, needed_appliance in all_actions_in_recipe:
-            can_do = any(
-                action in APPLIANCE_ACTIONS.get(avail, [])
-                for avail in available_lower
-            )
-            compatible.append(can_do)
-
-        if compatible:
-            appliance_score = sum(compatible) / len(compatible)
-            scores.append(appliance_score)
-
-    # ── Check 3: Time constraint ───────────────────────────────
-    if max_time_minutes and estimated_time_minutes:
-        if estimated_time_minutes <= max_time_minutes:
-            time_score = 1.0
-        else:
-            # Penalize proportionally to how much it exceeds limit
-            excess = estimated_time_minutes - max_time_minutes
-            time_score = max(0.0, 1.0 - (excess / max_time_minutes))
-        scores.append(time_score)
-
-    # ── Return average of all constraint scores ────────────────
-    if not scores:
-        return 1.0  # no constraints = fully satisfied
+    for ingredient in ingredients:
+        name = parse_ingredient(ingredient).name
+        if name in ALWAYS_AVAILABLE or any(names_match(name, item) for item in pantry):
+            scores.append(1.0)
+            continue
+        substitutes = get_substitutes(name, top_k=5) if name else []
+        found = any(names_match(s["ingredient"], item) for s in substitutes for item in pantry)
+        scores.append(0.6 if found else 0.0)
     return round(float(np.mean(scores)), 4)
 
 
-# ──────────────────────────────────────────────────────────────
-# COMPONENT 3: INGREDIENT FEASIBILITY SCORE
-# Checks if recipe ingredients are available or substitutable
-# ──────────────────────────────────────────────────────────────
-
-def ingredient_feasibility_score(
-    recipe_ingredients: list[str],
-    available_ingredients: list[str]
-) -> float:
-    """
-    Scores how feasible the recipe is given available ingredients.
-    
-    For each recipe ingredient:
-    - If available → full score (1.0)
-    - If a substitute exists in available list → partial score (0.6)
-    - If neither → zero score (0.0)
-    
-    Returns score between 0 and 1.
-    """
-    if not recipe_ingredients:
-        return 0.0
-
-    available_lower = [a.lower().strip() for a in available_ingredients]
-    ingredient_scores = []
-
-    for ing in recipe_ingredients:
-        ing_lower = ing.lower().strip()
-
-        # Check if directly available
-        if any(ing_lower in avail or avail in ing_lower
-               for avail in available_lower):
-            ingredient_scores.append(1.0)
-            continue
-
-        # Check if a substitute is available
-        try:
-            substitutes = get_substitutes(ing_lower, top_k=5)
-            sub_names = [s["ingredient"] for s in substitutes]
-            has_substitute = any(
-                any(sub in avail or avail in sub
-                    for avail in available_lower)
-                for sub in sub_names
-            )
-            ingredient_scores.append(0.6 if has_substitute else 0.0)
-        except Exception:
-            ingredient_scores.append(0.0)
-
-    return round(float(np.mean(ingredient_scores)), 4)
-
-
-# ──────────────────────────────────────────────────────────────
-# FINAL REWARD FUNCTION
-# Combines all 3 components into one score
-# ──────────────────────────────────────────────────────────────
-
-def compute_reward(
+def score_recipe(
     recipe_steps: list[str],
     recipe_ingredients: list[str],
-    available_ingredients: list[str],
-    dietary_restrictions: list[str] = None,
-    available_appliances: list[str] = None,
-    max_time_minutes: int = None,
-    estimated_time_minutes: int = None,
-    weights: dict = None
+    available_ingredients: list[str] | None = None,
+    dietary_restrictions=None,
+    available_appliances: list[str] | None = None,
+    max_time_minutes: float | None = None,
+    estimated_time_minutes: float | None = None,
+    max_budget: float | None = None,
+    estimated_cost: float | None = None,
 ) -> dict:
+    """Combine all parts into one score between 0 and 1.
+
+    Raises ValueError when there is no recipe to score.
     """
-    Master reward function. Computes all 3 scores and returns
-    a weighted final reward.
+    if not recipe_steps or not recipe_ingredients:
+        raise ValueError("a recipe needs at least one ingredient and one step")
 
-    Default weights:
-      coherence            → 0.3
-      constraint_satisfaction → 0.4
-      ingredient_feasibility  → 0.3
-
-    Returns a dict with all scores for transparency.
-    """
-    if weights is None:
-        weights = {
-            "coherence": 0.3,
-            "constraint": 0.4,
-            "feasibility": 0.3
-        }
-
-    c_score = coherence_score(recipe_steps)
-    cs_score = constraint_satisfaction_score(
-        " ".join(recipe_steps),
-        recipe_ingredients,
-        dietary_restrictions,
-        available_appliances,
-        max_time_minutes,
-        estimated_time_minutes
+    checks = constraint_checks(
+        " ".join(recipe_steps), recipe_ingredients, dietary_restrictions, available_appliances,
+        max_time_minutes, estimated_time_minutes, max_budget, estimated_cost,
     )
-    f_score = ingredient_feasibility_score(
-        recipe_ingredients,
-        available_ingredients
-    )
-
-    final_reward = round(
-        weights["coherence"] * c_score +
-        weights["constraint"] * cs_score +
-        weights["feasibility"] * f_score,
-        4
-    )
-
+    parts = {
+        "coherence": coherence_score(recipe_steps),
+        "constraint": round(float(np.mean(list(checks.values()))), 4) if checks else None,
+        "feasibility": feasibility_score(recipe_ingredients, available_ingredients),
+    }
+    used = {name: WEIGHTS[name] for name, value in parts.items() if value is not None}
+    total = sum(used.values())
+    overall = sum(parts[name] * weight for name, weight in used.items()) / total
     return {
-        "coherence_score": c_score,
-        "constraint_satisfaction_score": cs_score,
-        "ingredient_feasibility_score": f_score,
-        "final_reward": final_reward,
-        "weights_used": weights
+        "coherence_score": parts["coherence"],
+        "constraint_score": parts["constraint"],
+        "feasibility_score": parts["feasibility"],
+        "constraint_checks": checks,
+        "overall_score": round(overall, 4),
+        "weights_used": {name: round(weight / total, 4) for name, weight in used.items()},
     }
 
 
-# ── Test ───────────────────────────────────────────────────────
-if __name__ == "__main__":
-
-    # Test Recipe: Dal Tadka
-    steps = [
-        "Wash and soak toor dal for 30 minutes",
-        "Pressure cook dal with turmeric and salt for 3 whistles",
-        "Heat ghee in a pan",
-        "Add cumin seeds and let them splutter",
-        "Add chopped onion and saute until golden brown",
-        "Add ginger garlic paste and cook for 2 minutes",
-        "Add tomatoes and cook until soft",
-        "Pour the tadka over cooked dal",
-        "Garnish with coriander leaves and serve hot"
-    ]
-
-    ingredients = [
-        "toor dal", "turmeric", "salt", "ghee", "cumin",
-        "onion", "ginger", "garlic", "tomato", "coriander"
-    ]
-
-    available = [
-        "toor dal", "turmeric", "salt", "ghee", "cumin",
-        "onion", "ginger", "garlic", "tomato", "coriander"
-    ]
-
-    print("=" * 50)
-    print("TEST 1: Dal Tadka — all ingredients available")
-    print("=" * 50)
-    result = compute_reward(
-        recipe_steps=steps,
-        recipe_ingredients=ingredients,
-        available_ingredients=available,
-        dietary_restrictions=["vegetarian"],
-        available_appliances=["pressure cooker", "stovetop"],
-        max_time_minutes=45,
-        estimated_time_minutes=40
-    )
-    for k, v in result.items():
-        print(f"  {k}: {v}")
-
-    print("\n" + "=" * 50)
-    print("TEST 2: Dal Tadka — missing some ingredients")
-    print("=" * 50)
-    partial_available = ["toor dal", "turmeric", "salt", "cumin", "tomato"]
-    result2 = compute_reward(
-        recipe_steps=steps,
-        recipe_ingredients=ingredients,
-        available_ingredients=partial_available,
-        dietary_restrictions=["vegetarian"],
-        available_appliances=["stovetop"],
-        max_time_minutes=30,
-        estimated_time_minutes=40
-    )
-    for k, v in result2.items():
-        print(f"  {k}: {v}")
-
-    print("\n" + "=" * 50)
-    print("TEST 3: Vegan constraint violation (has ghee)")
-    print("=" * 50)
-    result3 = compute_reward(
-        recipe_steps=steps,
-        recipe_ingredients=ingredients,
-        available_ingredients=available,
-        dietary_restrictions=["vegan"],
-        available_appliances=["pressure cooker", "stovetop"]
-    )
-    for k, v in result3.items():
-        print(f"  {k}: {v}")
+def verdict(score: float) -> str:
+    if score >= 0.75:
+        return "Excellent"
+    if score >= 0.55:
+        return "Good"
+    if score >= 0.35:
+        return "Fair"
+    return "Needs improvement"

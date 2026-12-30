@@ -1,39 +1,21 @@
-# retrieval/embedder.py
-# Handles loading the MiniLM model and embedding text
+"""Loads the MiniLM sentence embedder once and shares it across the project."""
+import logging
+from functools import lru_cache
 
-from sentence_transformers import SentenceTransformer
-from config import EMBEDDING_MODEL
+from config import EMBEDDING_MODEL  # import config before torch, see config.py
+
 import torch
+from sentence_transformers import SentenceTransformer
+
+log = logging.getLogger(__name__)
 
 
-def load_embedder():
-    """
-    Load MiniLM embedding model onto GPU if available, else CPU.
-    Returns the SentenceTransformer model.
-    """
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    print(f"Loading embedding model '{EMBEDDING_MODEL}' on {device}...")
-    model = SentenceTransformer(EMBEDDING_MODEL, device=device)
-    print(f"Embedder ready on {model.device}")
-    return model
+def pick_device() -> str:
+    return "cuda" if torch.cuda.is_available() else "cpu"
 
 
-def embed_texts(model, texts: list[str], normalize: bool = True) -> list[list[float]]:
-    """
-    Embed a list of strings using the given SentenceTransformer model.
-
-    Args:
-        model: loaded SentenceTransformer
-        texts: list of strings to embed
-        normalize: whether to L2-normalize embeddings (required for cosine similarity)
-
-    Returns:
-        List of embedding vectors as Python lists
-    """
-    embeddings = model.encode(
-        texts,
-        batch_size=64,
-        show_progress_bar=False,
-        normalize_embeddings=normalize
-    )
-    return embeddings.tolist()
+@lru_cache(maxsize=1)
+def load_embedder() -> SentenceTransformer:
+    device = pick_device()
+    log.info("Loading embedding model %s on %s", EMBEDDING_MODEL, device)
+    return SentenceTransformer(EMBEDDING_MODEL, device=device)

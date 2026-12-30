@@ -1,305 +1,117 @@
-from flask import Flask, request, jsonify
-import os
-import importlib.util
+"""REST API for substitution, scoring and cost. Needs no recipe index or API key.
 
-app = Flask(__name__)
+Usage: python -m app.api
+"""
+import logging
 
-# ── Load modules ───────────────────────────────────────────────
-base = os.path.dirname(os.path.abspath(__file__))
+from config import API_PORT
 
-def _load(name, rel_path):
-    path = os.path.join(base, rel_path)
-    spec = importlib.util.spec_from_file_location(name, path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+from flask import Flask, jsonify, request
 
-print("Loading modules...")
-sub_mod = _load("substitution_model", "substitution/substitution_model.py")
-reward_mod = _load("reward_function", "mcts/reward_function.py")
-cost_mod = _load("cost_estimator", "cost_estimator/cost_estimator.py")
-print("All modules loaded. API ready!")
+from enrichment.cost_estimator import estimate_cost
+from enrichment.recipe_scorer import score_recipe
+from enrichment.service import analyse_recipe
+from enrichment.substitution_model import get_substitutes
 
-# ══════════════════════════════════════════════════════════════
-# ROUTE 1: Health check
-# ══════════════════════════════════════════════════════════════
-
-@app.route("/", methods=["GET"])
-def health():
-    return jsonify({
-        "status": "running",
-        "module": "Person 3 — Substitution + Reward + Cost",
-        "routes": [
-            "GET  /",
-            "POST /substitute",
-            "POST /score",
-            "POST /cost",
-            "POST /pipeline"
-        ]
-    })
-
-# ══════════════════════════════════════════════════════════════
-# ROUTE 2: Ingredient substitution
-# POST /substitute
-# ══════════════════════════════════════════════════════════════
-
-@app.route("/substitute", methods=["POST"])
-def substitute():
-    """
-    Input JSON:
-    {
-        "ingredient": "butter",
-        "top_k": 5,           (optional, default 5)
-        "indian_boost": 0.15  (optional, default 0.15)
-    }
-
-    Output JSON:
-    {
-        "ingredient": "butter",
-        "substitutes": [
-            {
-                "ingredient": "ghee",
-                "flavor_similarity": 0.45,
-                "embedding_similarity": 0.72,
-                "final_score": 0.73,
-                "is_indian": true,
-                "source": "curated_kb"
-            },
-            ...
-        ]
-    }
-    """
-    data = request.get_json()
-
-    if not data or "ingredient" not in data:
-        return jsonify({"error": "Missing 'ingredient' in request body"}), 400
-
-    ingredient = data["ingredient"]
-    top_k = data.get("top_k", 5)
-    indian_boost = data.get("indian_boost", 0.15)
-
-    try:
-        subs = sub_mod.get_substitutes(
-            ingredient,
-            top_k=top_k,
-            indian_boost=indian_boost
-        )
-        return jsonify({
-            "ingredient": ingredient,
-            "substitutes": subs
-        })
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+log = logging.getLogger(__name__)
 
 
-# ══════════════════════════════════════════════════════════════
-# ROUTE 3: Recipe scoring
-# POST /score
-# ══════════════════════════════════════════════════════════════
-
-@app.route("/score", methods=["POST"])
-def score():
-    """
-    Input JSON:
-    {
-        "recipe_steps": ["Wash dal", "Pressure cook", ...],
-        "recipe_ingredients": ["toor dal", "ghee", ...],
-        "available_ingredients": ["toor dal", "cumin", ...],
-        "dietary_restrictions": ["vegetarian"],     (optional)
-        "available_appliances": ["stovetop"],        (optional)
-        "max_time_minutes": 45,                      (optional)
-        "estimated_time_minutes": 40                 (optional)
-    }
-
-    Output JSON:
-    {
-        "coherence_score": 0.72,
-        "constraint_satisfaction_score": 1.0,
-        "ingredient_feasibility_score": 0.85,
-        "final_reward": 0.84,
-        "weights_used": {...}
-    }
-    """
-    data = request.get_json()
-
-    required = ["recipe_steps", "recipe_ingredients", "available_ingredients"]
-    for field in required:
-        if field not in data:
-            return jsonify({"error": f"Missing '{field}' in request body"}), 400
-
-    try:
-        result = reward_mod.compute_reward(
-            recipe_steps=data["recipe_steps"],
-            recipe_ingredients=data["recipe_ingredients"],
-            available_ingredients=data["available_ingredients"],
-            dietary_restrictions=data.get("dietary_restrictions"),
-            available_appliances=data.get("available_appliances"),
-            max_time_minutes=data.get("max_time_minutes"),
-            estimated_time_minutes=data.get("estimated_time_minutes")
-        )
-        return jsonify(result)
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+class BadRequest(ValueError):
+    """The request body is missing something or has the wrong type."""
 
 
-# ══════════════════════════════════════════════════════════════
-# ROUTE 4: Cost estimation
-# POST /cost
-# ══════════════════════════════════════════════════════════════
-
-@app.route("/cost", methods=["POST"])
-def cost():
-    """
-    Input JSON:
-    {
-        "ingredients": ["toor dal", "2 onion", "ghee", ...],
-        "servings": 2   (optional, default 2)
-    }
-
-    Output JSON:
-    {
-        "total_cost": "₹85",
-        "cost_per_serving": "₹42.5",
-        "servings": 2,
-        "budget_category": "💚 Budget friendly",
-        "breakdown": [...],
-        "ingredients_not_found": [...]
-    }
-    """
-    data = request.get_json()
-
-    if not data or "ingredients" not in data:
-        return jsonify({"error": "Missing 'ingredients' in request body"}), 400
-
-    try:
-        result = cost_mod.estimate_cost(
-            recipe_ingredients=data["ingredients"],
-            servings=data.get("servings", 2)
-        )
-        return jsonify(result)
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+def _is_text_list(value) -> bool:
+    return isinstance(value, list) and all(isinstance(v, str) and v.strip() for v in value)
 
 
-# ══════════════════════════════════════════════════════════════
-# ROUTE 5: Full pipeline
-# POST /pipeline
-# ══════════════════════════════════════════════════════════════
-
-@app.route("/pipeline", methods=["POST"])
-def pipeline():
-    """
-    Main route — Person 2 calls this after generating a recipe.
-
-    Input JSON:
-    {
-        "recipe_steps": ["Wash dal", "Heat oil", ...],
-        "recipe_ingredients": ["toor dal", "ghee", "cumin", ...],
-        "available_ingredients": ["toor dal", "cumin", ...],
-        "dietary_restrictions": ["vegetarian"],   (optional)
-        "available_appliances": ["stovetop"],      (optional)
-        "max_time_minutes": 45,                    (optional)
-        "estimated_time_minutes": 40,              (optional)
-        "servings": 2,                             (optional)
-        "top_k_substitutes": 3                     (optional)
-    }
-
-    Output JSON:
-    {
-        "missing_ingredients": ["ghee"],
-        "substitutions": {
-            "ghee": [
-                {"ingredient": "butter", "final_score": 0.73, ...},
-                ...
-            ]
-        },
-        "reward": {
-            "coherence_score": 0.72,
-            "constraint_satisfaction_score": 1.0,
-            "ingredient_feasibility_score": 0.85,
-            "final_reward": 0.84
-        },
-        "cost": {
-            "total_cost": "₹85",
-            "cost_per_serving": "₹42.5",
-            "budget_category": "💚 Budget friendly",
-            ...
-        },
-        "verdict": "✅ Excellent — recipe is highly feasible",
-        "reward_score": 0.84
-    }
-    """
-    data = request.get_json()
-
-    required = ["recipe_steps", "recipe_ingredients", "available_ingredients"]
-    for field in required:
-        if field not in data:
-            return jsonify({"error": f"Missing '{field}' in request body"}), 400
-
-    try:
-        recipe_steps = data["recipe_steps"]
-        recipe_ingredients = data["recipe_ingredients"]
-        available_ingredients = data["available_ingredients"]
-        dietary_restrictions = data.get("dietary_restrictions")
-        available_appliances = data.get("available_appliances")
-        max_time = data.get("max_time_minutes")
-        est_time = data.get("estimated_time_minutes")
-        servings = data.get("servings", 2)
-        top_k = data.get("top_k_substitutes", 3)
-
-        # Find missing ingredients
-        available_lower = [a.lower().strip() for a in available_ingredients]
-        missing = [
-            ing for ing in recipe_ingredients
-            if not any(
-                ing.lower().strip() in avail or avail in ing.lower().strip()
-                for avail in available_lower
-            )
-        ]
-
-        # Get substitutions
-        substitutions = {}
-        for ing in missing:
-            substitutions[ing] = sub_mod.get_substitutes(ing, top_k=top_k)
-
-        # Compute reward
-        reward = reward_mod.compute_reward(
-            recipe_steps=recipe_steps,
-            recipe_ingredients=recipe_ingredients,
-            available_ingredients=available_ingredients,
-            dietary_restrictions=dietary_restrictions,
-            available_appliances=available_appliances,
-            max_time_minutes=max_time,
-            estimated_time_minutes=est_time
-        )
-
-        # Estimate cost
-        cost = cost_mod.estimate_cost(recipe_ingredients, servings=servings)
-
-        # Verdict
-        reward_score = reward["final_reward"]
-        if reward_score >= 0.75:
-            verdict = "✅ Excellent — recipe is highly feasible and well-suited"
-        elif reward_score >= 0.55:
-            verdict = "⚠️ Good — recipe is feasible with minor adjustments"
-        elif reward_score >= 0.35:
-            verdict = "🟠 Fair — recipe needs substitutions or constraint changes"
-        else:
-            verdict = "❌ Poor — recipe is not feasible under current constraints"
-
-        return jsonify({
-            "missing_ingredients": missing,
-            "substitutions": substitutions,
-            "reward": reward,
-            "cost": cost,
-            "verdict": verdict,
-            "reward_score": reward_score
-        })
-
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-# ── Run ────────────────────────────────────────────────────────
+_CHECKS = {
+    "text": (lambda v: isinstance(v, str) and v.strip(), "a non-empty string"),
+    "texts": (_is_text_list, "a list of non-empty strings"),
+    "filled_texts": (lambda v: _is_text_list(v) and v, "a non-empty list of strings"),
+    "count": (lambda v: _is_number(v) and isinstance(v, int) and 1 <= v <= 100,
+              "a whole number from 1 to 100"),
+    "positive": (lambda v: _is_number(v) and v > 0, "a number above 0"),
+}
+
+_RECIPE_FIELDS = {
+    "recipe_steps": "filled_texts",
+    "recipe_ingredients": "filled_texts",
+}
+_OPTIONAL_FIELDS = {
+    "available_ingredients": "texts",
+    "dietary_restrictions": "texts",
+    "available_appliances": "texts",
+    "max_time_minutes": "positive",
+    "estimated_time_minutes": "positive",
+    "max_budget": "positive",
+}
+
+
+def _read(required: dict, optional: dict) -> dict:
+    """Return the validated fields that were sent. Raises BadRequest otherwise."""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise BadRequest("The request body must be a JSON object.")
+    values = {}
+    for name, kind in {**required, **optional}.items():
+        if body.get(name) is None:
+            if name in required:
+                raise BadRequest(f"'{name}' is required.")
+            continue
+        check, description = _CHECKS[kind]
+        if not check(body[name]):
+            raise BadRequest(f"'{name}' must be {description}.")
+        values[name] = body[name]
+    return values
+
+
+def create_app() -> Flask:
+    app = Flask(__name__)
+    app.json.ensure_ascii = False
+
+    @app.errorhandler(BadRequest)
+    def bad_request(error):
+        return jsonify(error=str(error)), 400
+
+    @app.errorhandler(500)
+    def server_error(error):
+        log.error("Unhandled API error", exc_info=getattr(error, "original_exception", error))
+        return jsonify(error="Something went wrong on the server."), 500
+
+    @app.get("/")
+    def health():
+        return jsonify(status="running", routes=["/substitute", "/score", "/cost", "/pipeline"])
+
+    @app.post("/substitute")
+    def substitute():
+        """{"ingredient": "butter", "top_k": 5, "dietary_restrictions": ["vegan"]}"""
+        data = _read({"ingredient": "text"}, {"top_k": "count", "dietary_restrictions": "texts"})
+        return jsonify(ingredient=data["ingredient"], substitutes=get_substitutes(**data))
+
+    @app.post("/score")
+    def score():
+        """{"recipe_steps": [...], "recipe_ingredients": [...]} plus pantry and limits."""
+        return jsonify(score_recipe(**_read(_RECIPE_FIELDS, _OPTIONAL_FIELDS)))
+
+    @app.post("/cost")
+    def cost():
+        """{"ingredients": ["200 g paneer", "2 onions"], "servings": 2}"""
+        data = _read({"ingredients": "filled_texts"}, {"servings": "count"})
+        return jsonify(estimate_cost(data["ingredients"], data.get("servings", 2)))
+
+    @app.post("/pipeline")
+    def pipeline():
+        """Cost, score, missing ingredients and substitutes in one call."""
+        optional = {**_OPTIONAL_FIELDS, "servings": "count", "top_k_substitutes": "count"}
+        return jsonify(analyse_recipe(**_read(_RECIPE_FIELDS, optional)))
+
+    return app
+
+
 if __name__ == "__main__":
-    app.run(debug=True, port=5001)
+    logging.basicConfig(level=logging.INFO)
+    create_app().run(port=API_PORT)

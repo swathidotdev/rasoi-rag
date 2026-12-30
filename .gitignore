@@ -1,24 +1,23 @@
-# Data files — too large for GitHub, stay on Kaggle
-/kaggle/working/
-chroma_db/
-*.pkl
-*.parquet
-*.csv
-*.zip
+# Downloaded and generated data (see README for how to rebuild it)
+data/*
+!data/.gitkeep
+
+# Secrets
+.env
+.env.*
+!.env.example
 
 # Python
 __pycache__/
 *.py[cod]
-*.egg-info/
-.env
-.gradio/
+.pytest_cache/
 venv/
 .venv/
+.gradio/
 
-# Jupyter
+# Editors and OS
+.vscode/
+.idea/
 .ipynb_checkpoints/
-*.ipynb
-
-# OS
 .DS_Store
-
+Thumbs.db

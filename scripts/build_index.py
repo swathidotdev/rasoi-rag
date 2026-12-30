@@ -1,111 +1,96 @@
-# pipeline.py
-# Run this ONCE to build the vector store, BM25 index, and save the parquet file.
-# After this, just run app/gradio_app.py directly.
+"""Build the recipe index. Run once before starting the app.
 
+Usage: python -m scripts.build_index
+
+Downloads the dataset if needed, cleans it, then builds the keyword (BM25) and
+vector (ChromaDB) indexes.
+"""
+import logging
 import os
+import re
+import sys
+import time
+
+from config import BASE_DIR, DATAFRAME_PATH, MIN_INGREDIENTS
+
 import pandas as pd
-from config import (
-    CSV_PATH, DATAFRAME_PATH, NUM_RECIPES, MIN_INGREDIENTS
-)
-from retrieval.embedder import load_embedder
-from retrieval.vector_store import build_vector_store
-from retrieval.bm25_retriever import build_bm25_index
+import requests
+
+_DEVANAGARI = r"[\u0900-\u097F]"
 
 
-# ── Step 1: Load and clean the dataset ─────────────────────────
-print("=" * 50)
-print("STEP 1: Loading and cleaning RecipeNLG dataset...")
-print("=" * 50)
+def _split_ingredients(text: str) -> list[str]:
+    """Split on commas, but not on commas inside brackets."""
+    parts = re.split(r",(?![^()]*\))", text)
+    return [re.sub(r"\s+", " ", p).strip() for p in parts if p.strip()]
 
-df = pd.read_csv(CSV_PATH, nrows=NUM_RECIPES)
-print(f"Loaded {len(df)} rows from CSV.")
 
-# Keep only needed columns
-df = df[["title", "ingredients", "directions"]].copy()
+def clean_recipes(raw: pd.DataFrame) -> pd.DataFrame:
+    """Keep complete English recipes and add the text used for search and prompts."""
+    df = pd.DataFrame({
+        "title": raw["TranslatedRecipeName"],
+        "ingredients": raw["TranslatedIngredients"],
+        "directions": raw["TranslatedInstructions"],
+        "cuisine": raw["Cuisine"],
+        "course": raw["Course"],
+        "url": raw["URL"],
+    }).dropna(subset=["title", "ingredients", "directions"])
 
-# Drop nulls
-df.dropna(subset=["title", "ingredients", "directions"], inplace=True)
+    # Some rows were never translated from Hindi.
+    text = df["title"] + df["ingredients"] + df["directions"]
+    df = df[~text.str.contains(_DEVANAGARI)]
 
-# Parse ingredients — stored as string representation of a list in the CSV
-import ast
+    for column in ("title", "directions"):
+        df[column] = df[column].str.replace(r"\s+", " ", regex=True).str.strip()
+    # Steps are often run together: "keep aside.In a pan" -> "keep aside. In a pan"
+    df["directions"] = df["directions"].str.replace(r"([a-z)])\.([A-Z])", r"\1. \2", regex=True)
+    df["ingredients"] = df["ingredients"].map(_split_ingredients)
+    df = df[df["ingredients"].map(len) >= MIN_INGREDIENTS]
+    df = df.drop_duplicates(subset="title").reset_index(drop=True)
 
-def parse_list_column(val):
+    ingredients = df["ingredients"].map(", ".join)
+    df["document"] = (
+        df["title"] + ". " + df["cuisine"] + ". " + df["course"] + ". "
+        + ingredients + ". " + df["directions"].str[:300]
+    )
+    df["full_text"] = (
+        "Title: " + df["title"] + "\nIngredients: " + ingredients
+        + "\nInstructions: " + df["directions"]
+    )
+    return df
+
+
+def build_index(raw: pd.DataFrame) -> int:
+    """Clean the recipes, write every index file, and return the recipe count."""
+    from retrieval.bm25_retriever import build_bm25_index
+    from retrieval.embedder import load_embedder
+    from retrieval.vector_store import build_vector_store
+
+    os.makedirs(BASE_DIR, exist_ok=True)
+    df = clean_recipes(raw)
+    if df.empty:
+        raise RuntimeError("no usable recipes were found in the dataset")
+    print(f"Kept {len(df)} of {len(raw)} recipes after cleaning.")
+    df.to_parquet(DATAFRAME_PATH, index=False)
+    build_bm25_index(df)
+    print("Keyword index built. Embedding recipes...")
+    build_vector_store(df, load_embedder())
+    return len(df)
+
+
+def main() -> None:
+    from scripts.fetch_dataset import fetch_dataset
+
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    start = time.time()
     try:
-        parsed = ast.literal_eval(val)
-        return parsed if isinstance(parsed, list) else []
-    except Exception:
-        return []
-
-df["ingredients"] = df["ingredients"].apply(parse_list_column)
-df["directions"]  = df["directions"].apply(parse_list_column)
-
-# Filter out recipes with too few ingredients
-df = df[df["ingredients"].apply(len) >= MIN_INGREDIENTS].reset_index(drop=True)
-print(f"After filtering (min {MIN_INGREDIENTS} ingredients): {len(df)} recipes.")
-
-# Build document string — what gets embedded and searched
-# Format: "title. ingredient1, ingredient2. step1 step2..."
-df["document"] = df.apply(
-    lambda row: (
-        row["title"] + ". " +
-        ", ".join(row["ingredients"]) + ". " +
-        " ".join(row["directions"])[:300]
-    ),
-    axis=1
-)
-
-# Build full_text — used as context in the LLM prompt
-df["full_text"] = df.apply(
-    lambda row: (
-        f"Title: {row['title']}\n"
-        f"Ingredients: {', '.join(row['ingredients'])}\n"
-        f"Instructions: {' '.join(row['directions'])}"
-    ),
-    axis=1
-)
-
-# ── Step 2: Save cleaned dataframe ─────────────────────────────
-print("\n" + "=" * 50)
-print("STEP 2: Saving cleaned dataframe...")
-print("=" * 50)
-
-os.makedirs(os.path.dirname(DATAFRAME_PATH), exist_ok=True)
-df.to_parquet(DATAFRAME_PATH, index=False)
-print(f"Saved to {DATAFRAME_PATH}")
+        count = build_index(pd.read_csv(fetch_dataset()))
+    except (RuntimeError, requests.RequestException) as error:
+        sys.exit(f"Index build failed: {error}")
+    print(f"\nDone: {count} recipes indexed in {time.time() - start:.0f}s. Files are in {BASE_DIR}")
+    print("Start the app with:  python -m app.gradio_app")
 
 
-# ── Step 3: Load embedder ───────────────────────────────────────
-print("\n" + "=" * 50)
-print("STEP 3: Loading embedding model...")
-print("=" * 50)
-
-embedder = load_embedder()
-
-
-# ── Step 4: Build ChromaDB vector store ────────────────────────
-print("\n" + "=" * 50)
-print("STEP 4: Building ChromaDB vector store...")
-print("         This will take 10-20 mins on CPU for 50K recipes.")
-print("=" * 50)
-
-collection = build_vector_store(df, embedder)
-
-
-# ── Step 5: Build BM25 index ───────────────────────────────────
-print("\n" + "=" * 50)
-print("STEP 5: Building BM25 index...")
-print("=" * 50)
-
-bm25 = build_bm25_index(df)
-
-
-# ── Done ────────────────────────────────────────────────────────
-print("\n" + "=" * 50)
-print("ALL DONE. Pipeline complete.")
-print(f"  Recipes indexed : {len(df)}")
-print(f"  Parquet saved   : {DATAFRAME_PATH}")
-print(f"  ChromaDB saved  : in data/chroma_db/")
-print(f"  BM25 saved      : in data/bm25_index.pkl")
-print("\nYou can now run the app:")
-print("  python app/gradio_app.py")
-print("=" * 50)
+if __name__ == "__main__":
+    main()
