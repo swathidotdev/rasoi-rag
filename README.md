@@ -91,7 +91,9 @@ This downloads the dataset (24 MB), checks it, and builds the search index. It t
 python -m app.gradio_app
 ```
 
-Open http://127.0.0.1:7860. The first photo you upload downloads the CLIP model (about 600 MB).
+Open http://127.0.0.1:7860. Groq's free plan has a per-minute limit, so if you generate several recipes in a row, the app may pause for up to a minute.
+
+The first photo you upload downloads the CLIP model (about 600 MB).
 
 ## Settings
 

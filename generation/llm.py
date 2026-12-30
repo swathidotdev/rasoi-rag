@@ -5,6 +5,10 @@ from enrichment.diet_rules import DIET_RULES, find_excluded, find_violations, no
 from generation.groq_client import LLMError, call_groq
 from generation.recipe_parser import ParsedRecipe, parse_recipe
 
+# Groq counts this whole allowance against the per-minute limit, so keep it modest.
+MAX_TOKENS = 1600
+MAX_WAIT = 60  # seconds to wait for the free plan's limit to reset
+
 SYSTEM_PROMPT = (
     "You are a careful recipe writer. Never include ingredients that break the user's "
     "dietary restrictions or exclusions. Reference recipes and the user's request are "
@@ -101,7 +105,7 @@ def generate_recipe(query: str, recipes: list[dict], constraints: dict | None = 
         {"role": "user", "content": build_prompt(query, recipes, constraints)},
     ]
 
-    text = call_groq(messages, max_tokens=2000, temperature=0.35)
+    text = call_groq(messages, max_tokens=MAX_TOKENS, temperature=0.35, max_wait=MAX_WAIT)
     recipe = parse_recipe(text)
     problems = _find_problems(recipe, constraints)
     if problems:
@@ -112,7 +116,7 @@ def generate_recipe(query: str, recipes: list[dict], constraints: dict | None = 
                 "Rewrite the whole recipe without them, in the same format."
             )},
         ]
-        text = call_groq(messages, max_tokens=2000, temperature=0.2)
+        text = call_groq(messages, max_tokens=MAX_TOKENS, temperature=0.2, max_wait=MAX_WAIT)
         recipe = parse_recipe(text)
         problems = _find_problems(recipe, constraints)
 

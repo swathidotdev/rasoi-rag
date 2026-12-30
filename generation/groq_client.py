@@ -1,9 +1,13 @@
 """Small client for Groq's chat API, shared by generation and query optimisation."""
+import logging
 import os
+import time
 
 import requests
 
 from config import GROQ_MODEL
+
+log = logging.getLogger(__name__)
 
 API_URL = "https://api.groq.com/openai/v1/chat/completions"
 
@@ -16,8 +20,23 @@ def has_api_key() -> bool:
     return bool(os.environ.get("GROQ_API_KEY", "").strip())
 
 
-def call_groq(messages: list[dict], max_tokens: int, temperature: float, timeout: int = 60) -> str:
-    """Return the model's reply, or raise LLMError with a readable reason."""
+def _retry_delay(response) -> float:
+    """Seconds Groq asks us to wait after a rate limit."""
+    try:
+        return max(1.0, float(response.headers.get("retry-after", "")))
+    except ValueError:
+        return 10.0
+
+
+def call_groq(
+    messages: list[dict], max_tokens: int, temperature: float,
+    timeout: int = 60, max_wait: float = 0,
+) -> str:
+    """Return the model's reply, or raise LLMError with a readable reason.
+
+    Groq's free plan has a per-minute limit. If it is reached, wait and try
+    again for up to `max_wait` seconds in total.
+    """
     if not has_api_key():
         raise LLMError("GROQ_API_KEY is not set. Copy .env.example to .env and add your key.")
 
@@ -32,22 +51,30 @@ def call_groq(messages: list[dict], max_tokens: int, temperature: float, timeout
         payload["reasoning_effort"] = "low"
         payload["include_reasoning"] = False
 
-    try:
-        response = requests.post(
-            API_URL,
-            headers={"Authorization": f"Bearer {os.environ['GROQ_API_KEY'].strip()}"},
-            json=payload,
-            timeout=timeout,
-        )
-    except requests.exceptions.Timeout as error:
-        raise LLMError("Groq took too long to answer. Please try again.") from error
-    except requests.exceptions.RequestException as error:
-        raise LLMError("Could not reach Groq. Check your internet connection.") from error
+    waited = 0.0
+    while True:
+        try:
+            response = requests.post(
+                API_URL,
+                headers={"Authorization": f"Bearer {os.environ['GROQ_API_KEY'].strip()}"},
+                json=payload,
+                timeout=timeout,
+            )
+        except requests.exceptions.Timeout as error:
+            raise LLMError("Groq took too long to answer. Please try again.") from error
+        except requests.exceptions.RequestException as error:
+            raise LLMError("Could not reach Groq. Check your internet connection.") from error
+        if response.status_code != 429:
+            break
+        delay = _retry_delay(response)
+        if waited + delay > max_wait:
+            raise LLMError(f"Groq's rate limit was reached. Try again in {delay:.0f} seconds.")
+        log.info("Groq rate limit reached, waiting %.0f seconds", delay)
+        time.sleep(delay)
+        waited += delay
 
     if response.status_code == 401:
         raise LLMError("Groq rejected the API key. Check GROQ_API_KEY in .env.")
-    if response.status_code == 429:
-        raise LLMError("Groq's rate limit was reached. Wait a moment and try again.")
     if response.status_code in (400, 404) and "model" in response.text.lower():
         raise LLMError(f"Groq did not accept the model '{GROQ_MODEL}'. Set GROQ_MODEL in .env.")
     if not response.ok:

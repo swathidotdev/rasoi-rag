@@ -93,6 +93,7 @@ def coherence_score(steps: list[str]) -> float:
 def appliance_score(recipe_text: str, appliances: list[str]) -> float | None:
     """Share of the recipe's cooking methods the available appliances can do."""
     text = re.sub(r"[-\s]+", " ", recipe_text.lower())
+    text = re.sub(r"\bbaking (?:powder|soda)\b", " ", text)  # ingredients, not a method
     available = {a.lower().strip() for a in appliances}
     results = []
     for method, suitable in METHOD_APPLIANCES.items():

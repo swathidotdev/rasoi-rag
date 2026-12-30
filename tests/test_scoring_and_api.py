@@ -44,6 +44,7 @@ def test_appliance_labels():
     assert score("stovetop only", "Pressure cook the dal") == 0
     assert score("oven", "Fry the onions, then bake") == 1
     assert score("microwave only", "Mix and serve") is None
+    assert score("microwave only", "Add baking powder, then microwave") == 1
 
 
 def test_time_and_budget_change_the_score():

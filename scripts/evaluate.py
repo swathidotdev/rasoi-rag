@@ -7,7 +7,6 @@ Needs GROQ_API_KEY, because it scores real generated recipes.
 import argparse
 import logging
 import sys
-import time
 
 import config  # noqa: F401  (must come before torch)
 
@@ -37,6 +36,7 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=len(SAMPLES), help="number of requests to run")
     limit = parser.parse_args().limit
     logging.basicConfig(level=logging.WARNING, format="%(message)s")
+    logging.getLogger("generation.groq_client").setLevel(logging.INFO)  # show waiting
 
     if not has_api_key():
         sys.exit("GROQ_API_KEY is not set. Copy .env.example to .env and add your key.")
@@ -67,7 +67,6 @@ def main() -> None:
         save_result(request, recipe.text, scores)
         rows.append({"request": request, **scores, "rule_problems": len(recipe.problems)})
         print(f"Scored: {request}")
-        time.sleep(2)  # stay under the free tier's rate limit
 
     if not rows:
         sys.exit("No recipes were scored.")

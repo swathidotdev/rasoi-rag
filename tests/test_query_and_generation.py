@@ -113,7 +113,8 @@ def test_unreadable_reply_is_an_error(groq):
 
 # ── Groq client ───────────────────────────────────────────────
 class Reply:
-    def __init__(self, status=200, body=None, text=""):
+    def __init__(self, status=200, body=None, text="", headers=None):
+        self.headers = headers or {}
         self.status_code, self.ok, self._body, self.text = status, status < 400, body, text
 
     def json(self):
@@ -139,6 +140,24 @@ def test_groq_failures_are_errors(monkeypatch, reply, message):
     monkeypatch.setattr(groq_client.requests, "post", post)
     with pytest.raises(LLMError, match=message):
         call_groq([], 10, 0)
+
+
+def test_rate_limit_waits_then_retries(monkeypatch):
+    replies = [Reply(429, headers={"retry-after": "7"}), _answer("done")]
+    waits = []
+    monkeypatch.setenv("GROQ_API_KEY", "test")
+    monkeypatch.setattr(groq_client.requests, "post", lambda *a, **k: replies.pop(0))
+    monkeypatch.setattr(groq_client.time, "sleep", waits.append)
+    assert call_groq([], 10, 0, max_wait=30) == "done"
+    assert waits == [7]
+
+
+def test_rate_limit_longer_than_we_will_wait(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test")
+    monkeypatch.setattr(groq_client.requests, "post",
+                        lambda *a, **k: Reply(429, headers={"retry-after": "600"}))
+    with pytest.raises(LLMError, match="600 seconds"):
+        call_groq([], 10, 0, max_wait=30)
 
 
 def test_groq_success_and_missing_key(monkeypatch):
